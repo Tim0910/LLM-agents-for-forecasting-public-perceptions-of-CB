@@ -2,6 +2,7 @@ from transformers import AutoModelForCausalLM, AutoTokenizer
 import os
 import requests
 import json
+import time
 
 class Agent:
     """
@@ -9,7 +10,7 @@ class Agent:
     and language model access to generate personalized responses.
     """
 
-    def __init__(self, avatar_for_agent, model, tokenizer):
+    def __init__(self, avatar_for_agent, api_key, model_name):
         self.name = avatar_for_agent.get("name", "")
         self.age = avatar_for_agent.get("age", None)
         self.profession = avatar_for_agent.get("profession", "")
@@ -28,14 +29,48 @@ class Agent:
         self.cb_trust_factors = avatar_for_agent.get("cb_trust_factors", "")
         self.information_sources = avatar_for_agent.get("information_sources", "")
         self.emotional_tone = avatar_for_agent.get("emotional_tone", "")
-        self.model = model
-        self.tokenizer = tokenizer
+        self.api_key = api_key
+        self.model_name = model_name
+        self.trust_history = [self.trust_in_institutions]  # Track trust history
+        self.response_history = []  # Store response text
+        self.amenable_to_influence = self.calculate_amenability(self.trust_in_institutions)
 
-    def generate_response(self, prompt):
+    def calculate_amenability(self, trust):
+        """
+        Calculate influence amenability based on trust_in_institutions
+        - Close to 0 or 1: low influence (0)
+        - 0.3-0.5 range: high influence (1)
+        """
+        if trust < 0.3:
+            return trust / 0.6  # Linear increase from 0 to 0.5
+        elif trust <= 0.5:
+            return 1.0  # Plateau at maximum influence
+        else:
+            return (1.0 - trust) / 1  # Linear decrease from 0.5 to 0
+    
+    def is_complete_response(self, text: str) -> bool:
+        """More accurate response completion check"""
+        # Check minimum length threshold
+        if len(text) < 30:  # Increased minimum length
+            return False
+            
+        # Check for proper ending punctuation
+        if not any(text.endswith(punc) for punc in ['.', '!', '?', '"', "'", "»"]):
+            # Allow parentheses if they're balanced
+            # if text.count('(') != text.count(')'):
+            #     return False
+            # Allow lists/dashes
+            if not any(text.endswith(c) for c in [':', '-', '—', '*']):
+                return False
+        return True
+    
+    def generate_response(self, prompt, group_opinions=None, retry_count=0):
         """
         This method generates a text response to the given prompt, personalized
         based on the agent's traits and profile.
         """
+        MAX_RETRIES = 3 # 3
+
         full_prompt = (
             f"Ты — участник фокус-группы по имени {self.name}, {self.age} лет, "
             f"{self.profession}. Твой характер отличается следующими чертами ({self.traits}), "
@@ -51,9 +86,134 @@ class Agent:
             f"Вопрос, на который ты отвечаешь: {prompt}"
             f"Если вопрос содержит указания на другие мнения, учти их при формулировке ответа, если они согласуются с твоими убеждениями."
         )
-        inputs = self.tokenizer(full_prompt, return_tensors="pt").to(self.model.device)
-        output = self.model.generate(**inputs, max_new_tokens=200, temperature=self.sentiment)
-        return self.tokenizer.decode(output[0], skip_special_tokens=True)
+        # inputs = self.tokenizer(full_prompt, return_tensors="pt").to(self.model.device)
+        # output = self.model.generate(**inputs, max_new_tokens=200, temperature=self.sentiment)
+        # return self.tokenizer.decode(output[0], skip_special_tokens=True)
+
+        if group_opinions:
+            influence_context = (
+                f"\nКонтекст обсуждения: Другие участники выразили мнения: {group_opinions}. "
+                f"Твоя восприимчивость к мнениям других: {self.amenable_to_influence} "
+                f"(0 - невосприимчив, 1 - очень восприимчив). Учти это при формировании ответа."
+            )
+            full_prompt += influence_context
+
+        headers = {
+            "Authorization": f"Bearer {self.api_key}",
+            "Content-Type": "application/json"
+        }
+        
+        data = {
+            "model": self.model_name,
+            "messages": [
+                {"role": "system", "content": "Ты участник фокус-группы. Отвечай от первого лица, исходя из предоставленного описания своей роли."},
+                {"role": "user", "content": full_prompt}
+            ],
+            "max_tokens": 600,
+            "temperature": self.sentiment if self.sentiment > 0 else 0.1,  # используем настроение агента как температуру
+            "stop": ["\n\n", "###"]  # Add natural stopping points
+        }
+        
+        try:
+            response = requests.post("https://openrouter.ai/api/v1/chat/completions", 
+                                    headers=headers, 
+                                    json=data, 
+                                    timeout=90)
+            print(f"API Status: {response.status_code}") 
+            # Handle HTTP errors first
+            if response.status_code != 200:
+                return f"HTTP Error: {response.status_code}"
+            response_json = response.json()
+            if "error" in response_json:
+                error_msg = response_json["error"].get("message", "Unknown API error")
+                return f"API Error: {error_msg}"
+                
+            if "choices" not in response_json:
+                return "API Error: 'choices' field missing in response"
+            
+            if response_json['choices'][0]['finish_reason'] == 'length':
+                print(f"Warning: {self.name}'s response was truncated!")
+            
+            # Extract the actual response content
+            response_content = response_json['choices'][0]['message']['content'].strip()
+            if "deepseek" in self.model_name.lower():
+                # Handle DeepSeek's tendency to add metadata
+                if response_content.startswith("该助手为DeepSeek-R1"):
+                    print(f"Response starts with 该助手为DeepSeek-R1")
+                    # Extract actual response
+                    parts = response_content.split("\n\n", 1)
+                    if len(parts) > 1:
+                        response_content = parts[1]
+            
+            # if not self.is_complete_response(response_content) and retry_count < MAX_RETRIES:
+            #     print(f"Retrying truncated response for {self.name} (attempt {retry_count+1})")
+            #     return self.generate_response(prompt, group_opinions, retry_count+1)
+            # elif retry_count >= MAX_RETRIES:
+            #     print(f"Max retries reached for {self.name}, using partial response")
+            #     return response_content + " [TRUNCATED]"
+
+            # Only retry if response is completely empty
+            if not response_content.strip() and retry_count < MAX_RETRIES:
+                print(f"Retrying empty response for {self.name} (attempt {retry_count+1})")
+                return self.generate_response(prompt, group_opinions, retry_count+1)
+            
+            # Update trust using the CONTENT, not the response object
+            self.update_trust(response_content)
+            self.response_history.append(response_content)
+
+            return response_content
+        
+        except requests.exceptions.RequestException as e:
+            # === START OF NEW RATE LIMIT HANDLING ===
+            if "429" in str(e):  # Rate limit error
+                if retry_count < MAX_RETRIES:
+                    wait_time = 10 + (2 * retry_count)
+                    print(f"Rate limited. Waiting {wait_time} seconds...")
+                    time.sleep(wait_time)
+                    return self.generate_response(prompt, group_opinions, retry_count+1)
+                else:
+                    print(f"Max rate limit retries reached for {self.name}")
+                    return "API Error: Rate limit exceeded"
+            # === END OF NEW RATE LIMIT HANDLING ===
+            
+            print(f"Ошибка API: {str(e)}")
+            return "Не удалось получить ответ."
+        except Exception as e:
+            print(f"General error: {str(e)}")
+            return "Ошибка при обработке ответа"
+
+    # Trust shifting
+    def update_trust(self, response):
+        """Analyze response sentiment and update agent's trsut"""
+        # Simple rule-based sentiment analysis (customize as needed)
+        positive_triggers = ["согласен", "поддерживаю", "оптимистич", "позитив", "одобряю", 
+                             "разделяю", "доверяю", "понимаю", "понятн", "уверен",
+                             "стабильн", "успешн"]
+        negative_triggers = ["не согласен", "критич", "скептич", "опасен", "негатив",
+                             "не разделяю", "не доверяю", "не понимаю", "не понятн",
+                             "сомнен", "риск"]
+        
+        # Count sentiment indicators
+        import re
+        lower_text = response.lower()
+        
+        pos_count = sum(len(re.findall(rf'\b{trigger}\b', lower_text)) 
+                    for trigger in positive_triggers)
+        
+        neg_count = sum(len(re.findall(rf'\b{trigger}\b', lower_text)) 
+                    for trigger in negative_triggers)
+                
+        # Calculate sentiment shift (customize weights as needed)
+        shift = (pos_count * 0.02) - (neg_count * 0.02)
+        
+        # Apply shift with bounds [0, 1]
+        new_trust = max(0, min(1, self.trust_in_institutions + shift))
+        
+        # Update and track
+        self.trust_in_institutions = new_trust
+        self.trust_history.append(new_trust)
+
+        return new_trust
 
 
 class FocusGroup:
@@ -66,8 +226,10 @@ class FocusGroup:
                  model_for_preprocessing: str = "deepseek/deepseek-r1",
                  api_key_preprocessing: str = "",
                  use_auto_preprocessing: bool = True,
-                 model_for_agent = None,
-                 tokenizer_for_agent = None,
+                #  model_for_agent = None,
+                #  tokenizer_for_agent = None,
+                 api_key_agent: str = "",  # новый параметр
+                 model_name_agent: str = "deepseek/deepseek-r1",  # новый параметр
                  iterations: int = 2):
         """
         This method initializes all agents in the focus group from a list of config dicts.
@@ -89,9 +251,11 @@ class FocusGroup:
         self.model_for_preprocessing = model_for_preprocessing
         self.api_key_preprocessing = api_key_preprocessing
         self.use_auto_preprocessing = use_auto_preprocessing
-        self.model_for_agent = model_for_agent
-        self.tokenizer_for_agent = tokenizer_for_agent
+        # self.model_for_agent = model_for_agent
+        # self.tokenizer_for_agent = tokenizer_for_agent
         self.iterations = iterations
+        self.api_key_agent = api_key_agent
+        self.model_name_agent = model_name_agent
 
         if self.use_auto_preprocessing: # if we want avatars created automatically
             self.make_avatars()
@@ -103,8 +267,11 @@ class FocusGroup:
                 avatars.append(avatar)
         self.avatars = avatars
         self.agents = []
-        for i, avatar_for_agent in enumerate(avatars):
-            agent = self.create_agent(avatar_for_agent, self.model_for_agent, self.tokenizer_for_agent)
+        # for i, avatar_for_agent in enumerate(avatars):
+        #     agent = self.create_agent(avatar_for_agent, self.model_for_agent, self.tokenizer_for_agent)
+        #     self.agents.append(agent)
+        for avatar in avatars:
+            agent = Agent(avatar, self.api_key_agent, self.model_name_agent)
             self.agents.append(agent)
 
 
@@ -213,10 +380,52 @@ class FocusGroup:
         """
         This method collects responses from all agents to a given prompt.
         """
-        responses = []
+        # responses = []
+        # for agent in self.agents:
+        #     responses.append((agent.name, agent.generate_response(prompt)))
+        # return responses
+    
+        """
+        Collect responses for all iterations in proper order
+        Returns: list of tuples (agent_name, response, iteration_number)
+        """
+        all_responses = []
+        
+        # First iteration
+        iteration_context = f"Вопрос группе: {prompt}"
+        all_responses.append(("SYSTEM", iteration_context, 0))
+        
+        iteration_responses = []
         for agent in self.agents:
-            responses.append((agent.name, agent.generate_response(prompt)))
-        return responses
+            response = agent.generate_response(prompt)
+            response_tuple = (agent.name, response, 1)
+            iteration_responses.append(response_tuple)
+            all_responses.append(response_tuple)
+        
+        # Subsequent iterations
+        for iteration in range(2, self.iterations + 1):
+            # Build summary from previous iteration
+            prev_iteration_responses = [resp for (_, resp, it) in iteration_responses if it == iteration-1]
+            summary_text = '; '.join([f"{name}: {resp[:500]}..." 
+                                    for (name, resp, it) in iteration_responses 
+                                    if it == iteration-1])
+            
+            # Create new prompt with context
+            new_prompt = f"Ответь на вопрос: {prompt}. При формулировке ответа учти следующие мнения: {summary_text}"
+            
+            # Store context for output
+            iteration_context = f"Вопрос задан группе повторно (Итерация {iteration}): {new_prompt}"
+            all_responses.append(("SYSTEM", iteration_context, 0))
+            
+            # Clear previous iteration and collect new responses
+            iteration_responses = []
+            for agent in self.agents:
+                response = agent.generate_response(new_prompt, group_opinions=summary_text)
+                response_tuple = (agent.name, response, iteration)
+                iteration_responses.append(response_tuple)
+                all_responses.append(response_tuple)
+        
+        return all_responses
 
 
     def start_dialog(self):
@@ -225,41 +434,56 @@ class FocusGroup:
         and prints & saves responses until user types 'stop'.
         """
         print(f"Your synthetic focus group consists of {len(self.agents)} respondents.")
+        previous_trust = {agent.name: agent.trust_in_institutions for agent in self.agents}
+        
         while True:
             user_input = input("Введите вопрос к фокус-группе (или 'stop' для выхода): ")
             if user_input.lower().strip() == "stop":
                 print("Диалог завершён.")
                 break
-            if self.iterations == 1:
-                responses = self.respond_all(user_input)
-                with open(self.result_path, 'a', encoding='utf-8') as file:
-                    file.write(f"Вопрос группе: {user_input}\n")
-                    for response in responses:
-                        file.write(f"{response[0]} ответил: {response[1]}\n")
-            if self.iterations > 1:
-                responses = self.respond_all(user_input)
-                with open(self.result_path, 'a', encoding='utf-8') as file:
-                    file.write(f"Вопрос группе: {user_input}\n")
-                    summary = []
-                    for response in responses:
-                        file.write(f"{response[0]} ответил: {response[1]}\n")
-                        summary.append(response[1])
-                    for i in range(self.iterations - 1):
-                        repeat_input = f"Ответь на вопрос: {user_input}. При формулировке ответа учти следующие мнения: {' '.join(summary)}"
-                        file.write(f"Вопрос задан группе повторно: {repeat_input}\n")
-                        new_responses = self.respond_all(repeat_input)
-                        for response in new_responses:
-                            file.write(f"{response[0]} ответил: {response[1]}\n")
-                            summary.append(response[1])
-                            if len(" ".join(summary)) > 32000:
-                                summary = summary[self.get_group_number():]  # clean the summary if its size is larger than the model's context window
-
+            
+            pre_question_trust = {agent.name: agent.trust_in_institutions for agent in self.agents}
+            responses = self.respond_all(user_input)
+            
+            with open(self.result_path, 'a', encoding='utf-8') as file:
+                for response in responses:
+                    name, content, iteration = response
+                    if name == "SYSTEM":
+                        file.write(f"{content}\n")
+                    else:
+                        file.write(f"{name} ответил: {content}\n")
+            
+            # Print trust changes
+            print("\nИзменения доверия к институтам:")
+            for agent in self.agents:
+                change = agent.trust_in_institutions - pre_question_trust[agent.name]
+                print(f"{agent.name}: {change:+.2f} (Было: {pre_question_trust[agent.name]:.2f}, Стало: {agent.trust_in_institutions:.2f})")
+        
+        # Save full history when exiting
+        with open("trust_history.json", "w", encoding='utf-8') as f:
+            json.dump({
+                agent.name: {
+                    "trust_history": agent.trust_history,
+                    "responses": agent.response_history,
+                    "influence_factor": agent.amenable_to_influence,
+                    "final_trust": agent.trust_in_institutions
+                } for agent in self.agents
+            }, f, ensure_ascii=False, indent=2)
 
 if __name__ == "__main__":
-    MODEL = "Qwen/Qwen3-8B"
+    # MODEL = "Qwen/Qwen3-8B"
     API = "#########################################################################"
-    model = AutoModelForCausalLM.from_pretrained(MODEL, device_map="auto")
-    tokenizer = AutoTokenizer.from_pretrained(MODEL)
-    group = FocusGroup(use_auto_preprocessing = False, model_for_agent = model, tokenizer_for_agent = tokenizer, iterations = 1)
+    # model = AutoModelForCausalLM.from_pretrained(MODEL, device_map="auto")
+    # tokenizer = AutoTokenizer.from_pretrained(MODEL)
+    group = FocusGroup(
+        avatars_path=r'params',
+        use_auto_preprocessing = False,
+        api_key_preprocessing=API,
+        api_key_agent=API,  # передаем ключ для агентов
+        model_name_agent="deepseek/deepseek-r1", # "deepseek/deepseek-r1", # "deepseek/deepseek-r1-0528:free", # "mistralai/mistral-7b-instruct:free", # "mistralai/mistral-7b-instruct", # "deepseek/deepseek-r1",  # или другая модель
+        # model_for_agent = model, 
+        # tokenizer_for_agent = tokenizer, 
+        iterations = 2
+    )
     group.start_dialog()
     
